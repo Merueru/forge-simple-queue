@@ -85,6 +85,14 @@ Use the saved queue controls to save the current queue, restore it later, or cle
 - Save, restore, or clear a saved queue.
 - Keep recent history bounded.
 
+## Queue ETA
+
+ETA combines the estimated time remaining for the running job with estimates for pending jobs. A `+` means the displayed time covers only the jobs that could be estimated.
+
+Timing statistics survive restarts. The extension keeps up to 10 recent successful runs per timing profile in a local file capped at 1 MB. Runs that reload a model are tracked separately from runs that reuse the loaded model.
+
+Live ETA can adjust to the current sampling speed for supported single-image, single-pass txt2img jobs and fixed-size img2img jobs. Other workflows use timing history. Estimates can vary with the model, generation settings, and system load.
+
 ## Installation
 
 Clone this repository into your Forge extensions folder:
