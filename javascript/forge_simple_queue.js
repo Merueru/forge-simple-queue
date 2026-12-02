@@ -506,14 +506,23 @@
     const pending = (data.pending || []).map(job => renderJob(job, true)).join("");
     const etaSeconds = data?.eta?.seconds ?? data?.eta?.known_seconds;
     const unknownJobs = Number(data?.eta?.unknown_jobs || 0);
+    const etaLabel = data.pending_count > 0 ? "Queue ETA" : "ETA";
+    const preparing = data?.eta?.stage === "preparing";
+    const rough = data?.eta?.rough;
+    const duration = (preparing || rough) && etaSeconds >= 60
+      ? `${Math.round(etaSeconds / 60)} min`
+      : formatDuration(etaSeconds);
+    const incomplete = unknownJobs || data?.eta?.preparation_unknown;
     const etaText = Number.isFinite(etaSeconds)
-      ? `ETA ~ ${formatDuration(etaSeconds)}${unknownJobs ? "+" : ""}`
-      : unknownJobs ? "ETA -" : "";
-    const etaHint = data?.eta?.overdue ? "The running job has exceeded its estimate."
-      : data?.eta?.stage === "preparing" ? "Estimate excludes time remaining in model preparation."
-      : unknownJobs ? "Some jobs have no estimate."
-      : data?.eta?.live ? "Estimate uses the current sampling speed."
-      : data?.eta?.rough ? "Estimate based on less similar jobs." : "";
+      ? `${etaLabel} ~ ${duration}${incomplete ? "+" : ""}`
+      : unknownJobs ? `${etaLabel} -` : "";
+    const etaHint = [
+      data?.eta?.overdue && "The running job has exceeded its estimate.",
+      data?.eta?.preparation_unknown && "Model load time unknown.",
+      unknownJobs && "Some jobs have no estimate.",
+      data?.eta?.live && "Estimate uses the current sampling speed.",
+      rough && "Estimate based on less similar jobs."
+    ].filter(Boolean).join(" ");
     const eta = etaText ? `<span class="fsq-eta"${etaHint ? ` title="${escapeHtml(etaHint)}"` : ""}>${escapeHtml(etaText)}</span>` : "";
     body.innerHTML = `
       ${data.active ? `<div class="fsq-section-title">Running${eta}</div>` + active : ''}
