@@ -28,6 +28,7 @@ HISTORY_LIMIT = 30
 THUMBNAIL_SIZE = 96
 ETA_FILE_LIMIT = 1_000_000
 ETA_SAMPLES_PER_PROFILE = 10
+CONTROLNET_UNIT_TYPES = ("ControlNetUnit", "UiControlNetUnit")
 
 
 FORGE_STATE_KEYS = (
@@ -176,7 +177,11 @@ class QueueJob:
         self.generation_started_at: float | None = None
         self.tracks_generation_stage = False
         self.eta_load_state: str | None = None
+        self.eta_model_before: str | None = None
         self.live_eta_enabled = False
+        self.eta_processing_id: int | None = None
+        self.eta_adetailer = False
+        self.eta_base_finished_at: float | None = None
         self.live_eta_steps: int | None = None
         self.live_eta_observations: deque[tuple[int, float]] = deque(maxlen=5)
         self.completed_at: float | None = None
@@ -245,7 +250,7 @@ class QueueJob:
             return None
         return max(0.0, self.completed_at - self.started_at)
 
-    def supports_live_eta(self, processing: Any) -> bool:
+    def supports_live_eta(self, processing: Any, *, allow_adetailer: bool = False) -> bool:
         if self.tab == "img2img":
             # Forge sends the tab mode after the task ID and the resize mode
             # selector immediately before height. Older saved jobs use this layout too.
@@ -261,8 +266,8 @@ class QueueJob:
             and getattr(processing, "batch_size", None) == 1
             and not getattr(processing, "enable_hr", False)
             and getattr(processing, "refiner_checkpoint", None) in (None, "", "None", "none")
-            and not any(value for key, value in zip(self.input_keys, self.args)
-                        if key and key.endswith("ad_main_accordion-checkbox"))
+            and (allow_adetailer or not any(value for key, value in zip(self.input_keys, self.args)
+                                           if key and key.endswith("ad_main_accordion-checkbox")))
         )
 
     def eta_duration_seconds(self) -> float | None:
@@ -297,12 +302,39 @@ class QueueJob:
         def is_prompt(key: str) -> bool:
             return key in ("prompt", "negative_prompt") or key.endswith(("_prompt", "_prompts"))
 
-        def timing_value(value: Any) -> Any:
+        controlnet_units = []
+        adetailer_models = []
+        adetailer_enabled = next(
+            (value for key, value in zip(self.input_keys, self.args)
+             if key and key.endswith("ad_main_accordion-checkbox")),
+            None,
+        )
+
+        def timing_value(value: Any, count_adetailer: bool) -> Any:
+            is_controlnet_dict = isinstance(value, dict) and {"enabled", "module", "model"} <= value.keys()
+            if is_controlnet_dict or type(value).__name__ in CONTROLNET_UNIT_TYPES:
+                # Track the active unit's processing controls, not its pixels,
+                # preview output, or the index assigned while generating.
+                fields = (
+                    "module", "model", "weight", "resize_mode", "processor_res",
+                    "threshold_a", "threshold_b", "guidance_start", "guidance_end",
+                    "pixel_perfect", "control_mode", "hr_option", "use_preview_as_input",
+                )
+                get = value.get if is_controlnet_dict else lambda key, default=None: getattr(value, key, default)
+                if get("enabled", False):
+                    controlnet_units.append({key: stable_fingerprint_value(get(key)) for key in fields})
+                return None
             if isinstance(value, dict):
-                return {str(key): timing_value(item) for key, item in value.items()
+                if "ad_model" in value:
+                    model = value["ad_model"]
+                    if adetailer_enabled is False or value.get("ad_tab_enable") is False or model in (None, "", "None", "none"):
+                        return None
+                    if count_adetailer:
+                        adetailer_models.append(model)
+                return {str(key): timing_value(item, count_adetailer) for key, item in value.items()
                         if not is_prompt(str(key))}
             if isinstance(value, (list, tuple)):
-                return [timing_value(item) for item in value]
+                return [timing_value(item, count_adetailer) for item in value]
             return stable_fingerprint_value(value)
 
         def normalize(key: str | None, value: Any) -> Any:
@@ -311,7 +343,7 @@ class QueueJob:
                     value = json.loads(value)
                 except (TypeError, ValueError):
                     pass
-            return timing_value(value)
+            return timing_value(value, count_adetailer=not (key and key.endswith("ad_tab_order")))
 
         hires = self._arg_by_key("txt2img_hr-checkbox", "txt2img_hr", "txt2img_enable_hr")
         refiner = self._arg_by_key(f"{self.tab}_checkpoint")
@@ -330,6 +362,10 @@ class QueueJob:
         }
         if self._arg_by_key(f"{self.tab}_enable-checkbox") and refiner not in (None, "", "None", "none"):
             workload["refiner"] = [refiner, self._arg_by_key(f"{self.tab}_switch_at"), self._arg_by_key(f"{self.tab}_cfg")]
+        if controlnet_units:
+            workload["controlnet_units"] = controlnet_units
+        if adetailer_models:
+            workload["adetailer_models"] = adetailer_models
         return workload
 
     def to_dict(
@@ -499,7 +535,8 @@ class SimpleQueue:
         self._history: deque[QueueJob] = deque(maxlen=HISTORY_LIMIT)
         self._eta_path = Path(__file__).resolve().parent.parent / "data" / "eta_timings.json"
         self._eta_timings = self._load_eta_timings()
-        self._eta_fallback_cache: dict[tuple[str, str | None], tuple[float | None, int, bool]] = {}
+        self._eta_fallback_cache: dict[tuple[str, str | None], tuple[float | None, int, bool, bool]] = {}
+        self._eta_preparation_cache: dict[tuple[str, str], float | None] = {}
         self._active: QueueJob | None = None
         self._waiting: QueueJob | None = None
         self._queue_paused = False
@@ -722,6 +759,9 @@ class SimpleQueue:
             return None
 
     def record_direct_generation(self, tab: str, processing: Any, processed: Any = None) -> bool:
+        # ADetailer can call postprocess with an empty placeholder before its own passes.
+        if processed is not None and not getattr(processed, "images", None):
+            return False
         if getattr(processing, "is_api", False) or getattr(processing, "txt2img_upscale", False):
             return False
         if getattr(processing, "_forge_simple_queue_history_recorded", False):
@@ -1092,19 +1132,42 @@ class SimpleQueue:
                 samples = [duration for duration in durations if type(duration) in (int, float) and 0 < duration < 1e9]
                 if samples:
                     valid[profile] = {"features": features, "durations": samples[-ETA_SAMPLES_PER_PROFILE:]}
+                    for stage in ("adetailer_tails", "preparation"):
+                        values = entry.get(stage)
+                        if isinstance(values, list):
+                            valid[profile][stage] = [
+                                value for value in values if type(value) in (int, float) and 0 < value < 1e9
+                            ][-ETA_SAMPLES_PER_PROFILE:]
             return valid
         except (OSError, ValueError, RecursionError):
             return {}
 
     def _record_eta_timing_locked(self, job: QueueJob, duration: float):
         self._eta_fallback_cache.clear()
+        self._eta_preparation_cache.clear()
         profile = job.eta_sample_profile()
         existing = self._eta_timings.pop(profile, None)
         durations = existing["durations"] if existing else []
         self._eta_timings[profile] = {
             "features": self._timing_features(job),
-            "durations": [*durations, duration][-ETA_SAMPLES_PER_PROFILE:],
+            "durations": [*durations, round(duration, 3) or duration][-ETA_SAMPLES_PER_PROFILE:],
         }
+
+        tails = existing.get("adetailer_tails", []) if existing else []
+        if job.eta_base_finished_at is not None and job.completed_at is not None:
+            tail = job.completed_at - job.eta_base_finished_at
+            if 0 < tail <= duration:
+                tails = [*tails, round(tail, 3) or tail][-ETA_SAMPLES_PER_PROFILE:]
+        if tails:
+            self._eta_timings[profile]["adetailer_tails"] = tails
+
+        preparation = existing.get("preparation", []) if existing else []
+        if job.started_at is not None and job.generation_started_at is not None:
+            setup = job.generation_started_at - job.started_at
+            if 0 < setup < 1e9:
+                preparation = [*preparation, round(setup, 3) or setup][-ETA_SAMPLES_PER_PROFILE:]
+        if preparation:
+            self._eta_timings[profile]["preparation"] = preparation
 
         def encode_timings():
             return json.dumps({"version": 1, "profiles": self._eta_timings}, separators=(",", ":")).encode("ascii")
@@ -1336,6 +1399,7 @@ class SimpleQueue:
             "batch": batch,
             "batch_size": batch_size,
             "workload": timing_digest(workload),
+            "extension_units": [len(workload.get("controlnet_units", ())), len(workload.get("adetailer_models", ()))],
             "extra_processing": any(value for key, value in workload.items() if not key.endswith("_denoising_strength")),
             "load_state": job.eta_load_state,
         }
@@ -1404,6 +1468,11 @@ class SimpleQueue:
     ) -> tuple[float | None, int]:
         target = cls._timing_features(job)
         ranked: list[tuple[float, float]] = []
+        has_extra_passes = (
+            any(target["extension_units"])
+            or job.summary().get("refiner")
+            or job._arg_by_key("txt2img_hr-checkbox", "txt2img_hr", "txt2img_enable_hr")
+        )
         for candidate, duration in history_samples:
             score = cls._timing_similarity_score(target, candidate)
             if score is not None:
@@ -1413,10 +1482,11 @@ class SimpleQueue:
                 if ratio != 1.0 and target["extra_processing"]:
                     # Keep a fixed allowance for setup and extra passes when only
                     # the base step count changes in an otherwise identical warm run.
+                    min_ratio, max_ratio = (0.8, 1.25) if has_extra_passes else (2 / 3, 1.5)
                     if (candidate.get("load_state") != "warm"
                             or target["dimensions"] != candidate["dimensions"]
                             or target["batch"] != candidate["batch"]
-                            or not 0.8 <= ratio <= 1.25):
+                            or not min_ratio <= ratio <= max_ratio):
                         continue
                     ratio = 1.0 + (ratio - 1.0) * 0.85
                 # Avoid extrapolating far beyond measured workloads.
@@ -1454,6 +1524,11 @@ class SimpleQueue:
                 + (target["batch_size"] == candidate["batch_size"])
                 - abs(math.log2(ratio))
             )
+            candidate_units = candidate.get("extension_units")
+            if candidate_units is not None:
+                # Keep older timings eligible while preferring profiles whose
+                # active extensions and unit counts are known to match.
+                score += 3 if target["extension_units"] == candidate_units else -3
             # Use Forge's per-step evaluation count only for an otherwise similar
             # workload. Keep some of the measured time for work outside the sampler.
             target_evaluations = target.get("evaluations")
@@ -1476,11 +1551,9 @@ class SimpleQueue:
         return float(statistics.median(durations)), len(durations)
 
     @staticmethod
-    def _predict_eta_load_state(job: QueueJob) -> str | None:
-        if job.eta_load_state is not None:
-            return job.eta_load_state
+    def _eta_model_signature(job: QueueJob) -> str | None:
         try:
-            from modules.sd_models import checkpoint_aliases, model_data
+            from modules.sd_models import checkpoint_aliases
             from modules_forge.main_entry import forge_unet_storage_dtype_options
         except ImportError:
             return None
@@ -1497,11 +1570,47 @@ class SimpleQueue:
         dtype_name = job.forge_state.get("forge_unet_storage_dtype", getattr(shared.opts, "forge_unet_storage_dtype", None))
         dtype, _ = forge_unet_storage_dtype_options.get(dtype_name, (None, False))
         requested = dict(checkpoint_info=expected, additional_modules=modules, unet_storage_dtype=dtype)
-        return "warm" if model_data.forge_hash == str(requested) else "reload"
+        return str(requested)
+
+    @classmethod
+    def _predict_eta_load_state(cls, job: QueueJob, preceding_model: str | None = None) -> str | None:
+        if job.eta_load_state is not None:
+            return job.eta_load_state
+        requested = cls._eta_model_signature(job)
+        before = job.eta_model_before
+        if before is None:
+            before = preceding_model if preceding_model is not None else loaded_model_signature()
+        if requested is None or before is None:
+            return None
+        if not before:
+            return "cold"
+        return "warm" if before == requested else "reload"
+
+    def _estimate_preparation_locked(self, job: QueueJob, profile: str, load_state: str | None) -> float | None:
+        if load_state is None:
+            return None
+        exact = self._eta_timings.get(f"{profile}:generation:{load_state}", {})
+        if exact.get("preparation"):
+            return statistics.median(exact["preparation"])
+
+        forge = self._timing_features(job)["forge"]
+        cache_key = forge, load_state
+        if cache_key in self._eta_preparation_cache:
+            return self._eta_preparation_cache[cache_key]
+        samples = [
+            statistics.median(entry["preparation"])
+            for entry in self._eta_timings.values()
+            if entry.get("preparation") and entry["features"].get("load_state") == load_state
+            and entry["features"].get("forge") == forge
+        ]
+        estimate = statistics.median(samples) if samples else None
+        if len(self._eta_preparation_cache) < 128:
+            self._eta_preparation_cache[cache_key] = estimate
+        return estimate
 
     @staticmethod
     def _live_remaining_seconds(job: QueueJob, now: float) -> float | None:
-        if not job.live_eta_enabled or getattr(progress, "current_task", None) != job.task_id:
+        if not job.live_eta_enabled or job.eta_base_finished_at is not None or getattr(progress, "current_task", None) != job.task_id:
             return None
         state = getattr(shared, "state", None)
         if state is None or getattr(state, "job_no", None) != 0:
@@ -1568,29 +1677,44 @@ class SimpleQueue:
         unknown_jobs = 0
         total_seconds = 0.0
         fallback_sample_count = 0
-        fallback_estimates: dict[str, tuple[float | None, int]] = {}
+        fallback_estimates: dict[tuple[str, str | None], tuple[float | None, bool]] = {}
         approximate = False
         overdue = False
         live = False
         rough_profiles: set[str] = set()
+        preparation_estimates: dict[tuple[str, str | None], float | None] = {}
+        preceding_model = None
+        preparation_unknown = False
         for job in queue_jobs:
             live_remaining = (
                 self._live_remaining_seconds(job, now)
                 if job is self._active and stage == "generating" else None
             )
             profile = job.timing_profile()
-            load_state = self._predict_eta_load_state(job)
+            load_state = self._predict_eta_load_state(job, preceding_model)
+            if not (job.paused or job.editing or job.repeat_placeholder):
+                switches_model = (
+                    job.summary().get("refiner")
+                    or job._arg_by_key("txt2img_hr-checkbox", "txt2img_hr", "txt2img_enable_hr")
+                )
+                preceding_model = None if switches_model else self._eta_model_signature(job)
             generation_profile = f"{profile}:generation"
             warm_profile = f"{generation_profile}:warm"
-            preferred_profile = f"{generation_profile}:reload" if load_state == "reload" else warm_profile
+            preferred_profile = f"{generation_profile}:{load_state}" if load_state else warm_profile
+            reload_profile = f"{generation_profile}:reload"
             durations = None
-            for key in dict.fromkeys((preferred_profile, warm_profile, generation_profile, profile)):
+            tails = None
+            alternate = reload_profile if load_state == "cold" else preferred_profile
+            for key in dict.fromkeys((preferred_profile, alternate, warm_profile, generation_profile, profile)):
                 stored = self._eta_timings.get(key)
+                if job.eta_adetailer and stored and not tails:
+                    tails = stored.get("adetailer_tails")
                 durations = stored["durations"] if stored else samples.get(key)
                 if durations:
                     break
             estimate_key = (profile, load_state)
             if durations:
+                generation_only = key != profile
                 estimate = float(statistics.median(durations))
                 exact_samples[key] = len(durations)
                 if load_state is not None and key != preferred_profile:
@@ -1607,13 +1731,16 @@ class SimpleQueue:
                                 if f"{key}:generation" not in self._eta_timings and f"{key}:warm" not in self._eta_timings
                             ]
                         if load_state not in fallback_pools:
-                            warm, legacy, reloads = [], [], []
-                            for sample in history_samples:
-                                state = sample[0].get("load_state")
-                                (warm if state == "warm" else reloads if state == "reload" else legacy).append(sample)
-                            fallback_pools[load_state] = (reloads, warm, legacy) if load_state == "reload" else (warm, legacy)
-                        estimate, count, rough = None, 0, False
-                        for index, pool in enumerate(fallback_pools[load_state]):
+                            states = {
+                                "cold": ("cold", "reload", "warm", None),
+                                "reload": ("reload", "warm", None),
+                            }.get(load_state, ("warm", None))
+                            fallback_pools[load_state] = [
+                                (state, [sample for sample in history_samples if sample[0].get("load_state") == state])
+                                for state in states
+                            ]
+                        estimate, count, rough, generation_only = None, 0, False, False
+                        for index, (state, pool) in enumerate(fallback_pools[load_state]):
                             if not pool:
                                 continue
                             estimate, count = self._estimate_similar_duration_locked(job, pool)
@@ -1622,22 +1749,38 @@ class SimpleQueue:
                                 rough = estimate is not None
                             if estimate is not None:
                                 rough = rough or (load_state is not None and index > 0)
+                                generation_only = state is not None
                                 break
                         if not recent_samples and len(self._eta_fallback_cache) < 128:
-                            self._eta_fallback_cache[estimate_key] = estimate, count, rough
+                            self._eta_fallback_cache[estimate_key] = estimate, count, rough, generation_only
                     else:
-                        estimate, count, rough = cached
+                        estimate, count, rough, generation_only = cached
                     if rough:
                         rough_profiles.add(estimate_key)
-                    fallback_estimates[estimate_key] = estimate, count
+                    fallback_estimates[estimate_key] = estimate, generation_only
                     fallback_sample_count += count
-                estimate, _ = fallback_estimates[estimate_key]
+                estimate, generation_only = fallback_estimates[estimate_key]
                 if estimate is not None:
                     approximate = True
             if job is self._active and job.status == "running" and stage != "preparing":
                 started_at = job.generation_started_at if job.generation_started_at is not None else job.started_at
                 elapsed = max(0.0, now - started_at) if started_at is not None else 0.0
                 historical_remaining = estimate - elapsed if estimate is not None else None
+                if job.eta_adetailer:
+                    if not tails:
+                        live_remaining = None
+                    elif job.eta_base_finished_at is not None:
+                        tail_remaining = statistics.median(tails) - max(0.0, now - job.eta_base_finished_at)
+                        if tail_remaining > 0 and (
+                            historical_remaining is None
+                            or historical_remaining <= 0
+                            or abs(tail_remaining - historical_remaining) >= max(0.3, estimate * 0.05)
+                        ):
+                            total_seconds += tail_remaining
+                            live = approximate = True
+                            continue
+                    elif live_remaining is not None:
+                        live_remaining += statistics.median(tails)
                 if live_remaining is not None and (
                     historical_remaining is None
                     or historical_remaining <= 0
@@ -1654,6 +1797,16 @@ class SimpleQueue:
             if estimate is None:
                 unknown_jobs += 1
             else:
+                if generation_only and (stage == "preparing" or job is not self._active):
+                    if estimate_key not in preparation_estimates:
+                        preparation_estimates[estimate_key] = self._estimate_preparation_locked(job, profile, load_state)
+                    preparation = preparation_estimates[estimate_key]
+                    if preparation is not None:
+                        elapsed = (max(0.0, now - job.started_at)
+                                   if job is self._active and job.started_at is not None else 0.0)
+                        estimate += max(0.0, preparation - elapsed)
+                    elif load_state in ("cold", "reload") or (job is self._active and stage == "preparing"):
+                        preparation_unknown = approximate = True
                 total_seconds += estimate
 
         if unknown_jobs:
@@ -1661,6 +1814,7 @@ class SimpleQueue:
                 "seconds": None,
                 "known_seconds": round(total_seconds, 3) if total_seconds > 0 else None,
                 "stage": stage,
+                "preparation_unknown": preparation_unknown,
                 "live": live,
                 "live_enabled": stage == "generating" and active_job.live_eta_enabled,
                 "overdue": overdue,
@@ -1672,6 +1826,7 @@ class SimpleQueue:
         return {
             "seconds": round(total_seconds, 3),
             "stage": stage,
+            "preparation_unknown": preparation_unknown,
             "live": live,
             "live_enabled": stage == "generating" and active_job.live_eta_enabled,
             "overdue": overdue,
@@ -2222,6 +2377,7 @@ class SimpleQueue:
                     job.status = "running"
                     job.started_at = time.time()
                     job.tracks_generation_stage = True
+                    job.eta_model_before = loaded_model_signature()
                     self._active = job
 
                 self._checkpoint_recovery()
@@ -2264,7 +2420,12 @@ class SimpleQueue:
 
     def _run_job_with_lock(self, job: QueueJob):
         runner = txt2img.txt2img if job.tab == "txt2img" else img2img.img2img
-        args = [job.task_id, SimpleRequest(job.username)] + job.args[1:]
+        # Forge fills in ControlNet defaults and its unit index in place.
+        # Copy the settings object without copying the reference image buffers.
+        args = [job.task_id, SimpleRequest(job.username)] + [
+            copy.copy(value) if type(value).__name__ in CONTROLNET_UNIT_TYPES else value
+            for value in job.args[1:]
+        ]
         if self._queue_restore_state is None:
             self._queue_restore_state = capture_forge_state()
         apply_forge_state(job.forge_state)
@@ -3111,7 +3272,9 @@ class Script(scripts.Script):
             before = getattr(processing, "_forge_simple_queue_model_before", None)
             after = loaded_model_signature()
             if before is not None and after:
-                processing._forge_simple_queue_eta_load_state = "warm" if before == after else "reload"
+                processing._forge_simple_queue_eta_load_state = (
+                    "cold" if not before else "warm" if before == after else "reload"
+                )
         load_state = getattr(processing, "_forge_simple_queue_eta_load_state", None)
         task_id = getattr(progress, "current_task", None) or getattr(getattr(shared, "state", None), "job", None)
         with queue._condition:
@@ -3119,7 +3282,16 @@ class Script(scripts.Script):
             if job is not None and job.task_id == task_id and job.generation_started_at is None:
                 job.generation_started_at = now
                 job.eta_load_state = load_state
-                job.live_eta_enabled = job.supports_live_eta(processing)
+                job.eta_adetailer = bool(job.timing_workload().get("adetailer_models"))
+                job.live_eta_enabled = job.supports_live_eta(processing, allow_adetailer=job.eta_adetailer)
+                if job.eta_adetailer and job.live_eta_enabled:
+                    job.eta_processing_id = id(processing)
+
+    def postprocess_batch(self, processing, *args, **kwargs):
+        with queue._condition:
+            job = queue._active
+            if job is not None and job.eta_processing_id == id(processing) and job.eta_base_finished_at is None:
+                job.eta_base_finished_at = time.time()
 
     def postprocess(self, processing, processed, *args):
         tab = "img2img" if self.is_img2img else "txt2img"
