@@ -230,6 +230,7 @@
   const jobActionButton = (action, id, title, icon, tab = "") => `
     <button class="fsq-icon-action fsq-${action}" data-action="${action}" data-id="${id}" ${tab ? `data-tab="${tab}"` : ""} title="${title}" aria-label="${title}">${icon}</button>`;
   const icon = {
+    moveTop: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h12m-6 14V9m-5 5 5-5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path></svg>`,
     pause: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5h3v14H8zM13 5h3v14h-3z" fill="currentColor"></path></svg>`,
     play: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"></path></svg>`,
     edit: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14.7 6.3 3 3M4 20l3.6-.8L18.4 8.4a2.1 2.1 0 0 0-3-3L4.8 16.2 4 20Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path></svg>`,
@@ -331,7 +332,10 @@
         </label>` : '<span class="fsq-repeat-spacer"></span>'}
         ${hasThumbnail
           ? `<img class="fsq-thumbnail" src="${escapeHtml(job.thumbnail)}" alt="" loading="lazy" decoding="async">`
-          : `<span class="fsq-handle" ${pending ? 'title="Drag to reorder"' : ""} aria-hidden="true">${pending ? "::" : ""}</span>`}
+          : `<div class="fsq-reorder-controls">
+            <span class="fsq-handle" ${pending ? 'title="Drag to reorder"' : ""} aria-hidden="true">${pending ? "::" : ""}</span>
+            ${pending && job.index > 0 && !job.editing ? jobActionButton("move-top", job.id, "Move to top of queue", icon.moveTop) : ""}
+          </div>`}
         <div>
           <div class="fsq-identity">
             ${queuePosition || historyPosition ? `<span>${queuePosition || historyPosition}</span>` : ""}
@@ -1070,6 +1074,25 @@
       if (action === "repeat-job") {
         await api("/forge-simple-queue/repeat", {id, selected: actionButton.checked});
         await refreshQueueState();
+      } else if (action === "move-top") {
+        actionButton.disabled = true;
+        try {
+          const result = await api("/forge-simple-queue/move", {id, index: 0});
+          const moved = result.pending?.[0]?.id === id;
+          if (moved) {
+            showQueueToast("Moved to the top of the queue.", true);
+          } else if (result.active?.id === id) {
+            showQueueToast("Job is already starting.", true);
+          } else {
+            showQueueToast("Job is no longer available to move.", false);
+          }
+        } catch (err) {
+          showQueueToast("Could not move job to the top of the queue.", false);
+          throw err;
+        } finally {
+          actionButton.disabled = false;
+          await refreshQueueState({forceRender: true});
+        }
       } else if (action === "rename" && !editingName) {
         editingName = true;
         const input = document.createElement("input");
