@@ -145,6 +145,31 @@ def stable_fingerprint_value(value: Any) -> Any:
     return {"type": type(value).__name__, "repr": repr(value)}
 
 
+def adetailer_state_widgets(tab: str, inputs: list[Any], dependencies):
+    """Find ADetailer Neo widgets whose changes write into a generation input."""
+    prefix = f"script_{tab}_adetailer_ad_"
+    positions = {id(component): index for index, component in enumerate(inputs)}
+    widgets = {}
+    for dependency in dependencies:
+        if len(dependency.inputs) != 2 or len(dependency.outputs) != 1:
+            continue
+        state, widget = dependency.inputs
+        index = positions.get(id(state))
+        elem_id = getattr(widget, "elem_id", None) or ""
+        attr = (getattr(dependency.fn, "keywords", None) or {}).get("attr")
+        if index is not None and dependency.outputs[0] is state and elem_id.startswith(prefix) and attr:
+            widgets[id(widget)] = (widget, index, attr)
+    return list(widgets.values())
+
+
+def adetailer_widget_values(args: list[Any], widgets):
+    values = []
+    for _, index, attr in widgets:
+        state = args[index]
+        values.append(gr.update(value=_copy_value(state[attr])) if isinstance(state, dict) and attr in state else gr.skip())
+    return values
+
+
 class QueueJob:
     def __init__(
         self,
@@ -2974,6 +2999,39 @@ button.fsq-queue-paused:focus {
   accent-color: #60a5fa;
   cursor: pointer;
 }
+.fsq-reorder-controls {
+  display: grid;
+  justify-items: center;
+}
+.fsq-reorder-controls .fsq-move-top {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #9ca3af;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+}
+.fsq-job:not(.fsq-dragging):hover .fsq-move-top,
+.fsq-reorder-controls .fsq-move-top:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+.fsq-reorder-controls .fsq-move-top:is(:hover, :focus-visible) {
+  background: #253248;
+  color: #bfdbfe;
+}
+@media (hover: none) {
+  .fsq-reorder-controls .fsq-move-top {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
 .fsq-handle {
   display: grid;
   place-items: center;
@@ -3424,16 +3482,23 @@ class Script(scripts.Script):
             queue=False,
         )
 
+        context = get_blocks_context()
+        adetailer_widgets = adetailer_state_widgets(tab, inputs, context.fns.values() if context else ())
+        reuse_outputs = [*inputs, *(widget for widget, _, _ in adetailer_widgets)]
+
         def load_reuse(job_id: str):
             result = queue.reuse_job(job_id)
             if not result["ok"]:
-                return [gr.update() for _ in inputs]
-            return result["args"]
+                return [gr.skip() for _ in reuse_outputs]
+            args = result["args"]
+            if result["tab"] != tab or len(args) != len(inputs):
+                return [gr.skip() for _ in reuse_outputs]
+            return args + adetailer_widget_values(args, adetailer_widgets)
 
         self.reuse_load_button.click(
             fn=load_reuse,
             inputs=[self.reuse_job_id],
-            outputs=inputs,
+            outputs=reuse_outputs,
             show_progress=False,
             queue=False,
         )
