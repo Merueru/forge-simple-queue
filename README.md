@@ -76,7 +76,7 @@ Use the saved queue controls to save the current queue, restore it later, or cle
 
   **08/12/26**
   ![update](images/simqimg017.png)
-  - Add a button to move the queue to the top
+  - Add a button to move the queue to the top. (need to hover first)
 
 ## Features
 
