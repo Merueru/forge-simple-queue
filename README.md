@@ -75,6 +75,7 @@ Use the saved queue controls to save the current queue, restore it later, or cle
 - Fixed drag-and-drop ordering and base Checkpoint capture when adding a job while the Refiner is loading.
 
   **08/12/26**
+  ![update](images/simqimg017.png)
   - Add move queue to the top button
 
 ## Features
