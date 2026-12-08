@@ -74,6 +74,9 @@ Use the saved queue controls to save the current queue, restore it later, or cle
 - Added saved ETA statistics and live ETA updates for supported txt2img and img2img jobs, including mixed queues. (better ETA)
 - Fixed drag-and-drop ordering and base Checkpoint capture when adding a job while the Refiner is loading.
 
+  **08/12/26**
+  - Add move queue to the top button
+
 ## Features
 
 - Queue txt2img and img2img jobs.
