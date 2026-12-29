@@ -184,6 +184,8 @@ class QueueJob:
         repeat_placeholder: bool = False,
         source: str = "queue",
         name: str = "",
+        name_base: str = "",
+        name_manual: bool = False,
     ):
         self.id = job_id
         self.task_id = task_id
@@ -196,6 +198,8 @@ class QueueJob:
         self.repeat_placeholder = repeat_placeholder
         self.source = source
         self.name = name
+        self.name_base = name_base
+        self.name_manual = name_manual
         self.thumbnail: bytes | None = None
         self.created_at = time.time()
         self.started_at: float | None = None
@@ -479,6 +483,8 @@ class QueueJob:
             repeat_placeholder=self.repeat_placeholder,
             source=self.source,
             name=self.name,
+            name_base=self.name_base,
+            name_manual=self.name_manual,
         )
         history_job.thumbnail = self.thumbnail if self.status == "done" else None
         history_job.created_at = self.created_at
@@ -514,6 +520,8 @@ class QueueJob:
             repeat_id=self.repeat_id,
             repeat_placeholder=repeat_placeholder,
             name=self.name,
+            name_base=self.name_base,
+            name_manual=self.name_manual,
         )
 
     def clone_as_copy(self) -> "QueueJob":
@@ -744,7 +752,7 @@ class SimpleQueue:
         job = QueueJob(job_id, task_id, tab, args, input_keys, forge_state, username)
 
         with self._condition:
-            job.name = self._default_job_name_locked(job)
+            self._set_auto_job_name_locked(job)
             self._pending.append(job)
             self._condition.notify_all()
         self._schedule_recovery_checkpoint()
@@ -972,8 +980,7 @@ class SimpleQueue:
     def _restore_recovery_payload_locked(self, payload: dict[str, Any] | None):
         if not self._recovery_enabled or not isinstance(payload, dict):
             return
-        jobs = [self._job_from_snapshot(item) for item in payload.get("jobs", [])]
-        jobs = [job for job in jobs if job is not None]
+        jobs = self._jobs_from_snapshot(payload.get("jobs", []))
         if not jobs:
             return
         self._pending = deque(jobs)
@@ -1058,8 +1065,7 @@ class SimpleQueue:
                 data["message"] = "Pause or stop the active queue job before restoring."
                 return data
 
-            jobs = [self._job_from_snapshot(item) for item in snapshot.get("jobs", [])]
-            jobs = [job for job in jobs if job is not None]
+            jobs = self._jobs_from_snapshot(snapshot.get("jobs", []))
             self._pending = deque(jobs)
             self._queue_paused = bool(snapshot.get("queue_paused", False))
             self._queue_mode = str(snapshot.get("queue_mode") or ("pause" if self._queue_paused else "play"))
@@ -1281,6 +1287,8 @@ class SimpleQueue:
             "forge_state": _copy_value(job.forge_state),
             "username": job.username,
             "name": job.name,
+            "name_base": job.name_base,
+            "name_manual": job.name_manual,
             "repeat_id": job.repeat_id,
             "repeat_selected": job.repeat_id in self._repeat_order,
             "paused": job.paused,
@@ -1307,10 +1315,41 @@ class SimpleQueue:
             repeat_id=str(item.get("repeat_id") or job_id),
             repeat_placeholder=bool(item.get("repeat_placeholder", False)),
             name=str(item.get("name") or "")[:60],
+            name_base=str(item.get("name_base") or "")[:60],
+            name_manual=bool(item.get("name_manual")),
         )
+        if "name_manual" not in item and job.name:
+            # Recognize legacy automatic names from their prompt or the numbered Job fallback.
+            bases = {part[:55].strip() for part in self._prompt_name_parts(job.prompt)}
+            bases.add("Job")
+            for base in sorted(bases, key=len, reverse=True):
+                if job.name.startswith(base) and re.fullmatch(r"(?: [0-9]+)*", job.name[len(base):]):
+                    job.name_base = base
+                    break
+            else:
+                job.name_base = job.name
+                job.name_manual = True
         job.paused = bool(item.get("paused", False)) or job.repeat_placeholder
         job.status = "queued"
         return job
+
+    def _jobs_from_snapshot(self, items: list[dict[str, Any]]) -> list[QueueJob]:
+        jobs = []
+        repairs = []
+        for item in items:
+            job = self._job_from_snapshot(item)
+            if job is None:
+                continue
+            jobs.append(job)
+            if "name_manual" not in item and not job.name_manual:
+                suffix = job.name[len(job.name_base):]
+                if re.fullmatch(r"(?: [0-9]+){2,}", suffix):
+                    repairs.append(job)
+        names = {job.name.casefold() for job in jobs}
+        for job in repairs:
+            job.name = self._unique_job_name(job.name_base, names)
+            names.add(job.name.casefold())
+        return jobs
 
     def _job_dict(self, job: QueueJob, index: int | None = None, **kwargs) -> dict[str, Any]:
         return job.to_dict(index=index, repeat_selected=job.repeat_id in self._repeat_order, **kwargs)
@@ -1964,7 +2003,10 @@ class SimpleQueue:
         with self._condition:
             for job in self._pending:
                 if job.id == job_id:
+                    previous_prompt = job.prompt
                     job.update_text(prompt, negative_prompt)
+                    if not job.name_manual and job.prompt != previous_prompt:
+                        self._set_auto_job_name_locked(job, previous_prompt=previous_prompt)
                     if job.repeat_id in self._repeat_order:
                         self._repeat_templates[job.repeat_id] = job
                     updated = True
@@ -2066,6 +2108,7 @@ class SimpleQueue:
                 return {"ok": False, "message": "This queued job is not being edited."}
             if len(raw_args) != len(job.input_keys):
                 return {"ok": False, "message": "The current page inputs do not match this queued job."}
+            previous_prompt = job.prompt
             job.args = [_copy_value(value) for value in raw_args]
             job.args[0] = job.task_id
             job.editing = False
@@ -2073,6 +2116,8 @@ class SimpleQueue:
             job._prompt_snapshot = None
             job._negative_prompt_snapshot = None
             job._summary_snapshot = None
+            if not job.name_manual and job.prompt != previous_prompt:
+                self._set_auto_job_name_locked(job, previous_prompt=previous_prompt)
             if job.repeat_id in self._repeat_order:
                 self._repeat_templates[job.repeat_id] = job
             self._condition.notify_all()
@@ -2091,29 +2136,39 @@ class SimpleQueue:
         self._schedule_recovery_checkpoint()
         return result
 
-    def _default_job_name_locked(self, job: QueueJob, base: str = "") -> str:
-        jobs = list(self._iter_jobs_locked(include_history=True))
-        if not base:
+    @staticmethod
+    def _prompt_name_parts(prompt: str) -> list[str]:
+        return [part.strip() for part in re.split(r"[,\n]+", prompt) if part.strip()]
+
+    def _set_auto_job_name_locked(self, job: QueueJob, *, previous_prompt: str | None = None):
+        jobs = [item for item in self._iter_jobs_locked(include_history=True) if item is not job]
+        previous = None
+        if previous_prompt is None:
             previous = max(
                 (item for item in jobs if item.tab == job.tab and item.source == "queue"),
                 key=lambda item: item.created_at,
                 default=None,
             )
-            if previous is not None:
-                previous_parts = {part.strip().casefold() for part in previous.prompt.split(",")}
-                parts = [part.strip() for part in job.prompt.split(",") if part.strip()]
-                if any(part.casefold() in previous_parts for part in parts):
-                    base = next((part for part in parts if part.casefold() not in previous_parts), "")
+            previous_prompt = previous.prompt if previous else ""
+        parts = self._prompt_name_parts(job.prompt)
+        previous_parts = {part.casefold() for part in self._prompt_name_parts(previous_prompt)}
+        base = next((part for part in parts if part.casefold() not in previous_parts), "")
+        if not base and previous and not previous.name_manual and job.prompt == previous_prompt:
+            base = previous.name_base
+        job.name_base = (base or (parts[0] if parts else "Job"))[:55].strip()
+        job.name = self._unique_job_name(job.name_base, {item.name.casefold() for item in jobs})
 
-        names = {item.name.casefold() for item in jobs}
-        base = base[:55].strip()
-        if base and base.casefold() not in names:
+    @staticmethod
+    def _unique_job_name(base: str, names: set[str], *, manual: bool = False) -> str:
+        if (base != "Job" or manual) and base.casefold() not in names:
             return base
-        base = base or "Job"
-        number = 2 if base != "Job" else 1
-        while f"{base} {number}".casefold() in names:
+        number = 1 if base == "Job" and not manual else 2
+        while True:
+            suffix = f" {number}"
+            name = f"{base[:60 - len(suffix)].rstrip()}{suffix}"
+            if name.casefold() not in names:
+                return name
             number += 1
-        return f"{base} {number}"
 
     def rename_job(self, job_id: str, name: Any) -> dict[str, Any]:
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 60:
@@ -2123,6 +2178,8 @@ class SimpleQueue:
             if job is None:
                 return {"ok": False, "message": "The job is no longer available."}
             job.name = name.strip()
+            job.name_base = job.name
+            job.name_manual = True
         self._schedule_recovery_checkpoint()
         return {"ok": True, "name": job.name}
 
@@ -2132,7 +2189,13 @@ class SimpleQueue:
             if source is None:
                 return {"ok": False, "message": "The source job is no longer available."}
             job = source.clone_as_copy()
-            job.name = self._default_job_name_locked(job, source.name)
+            if source.name:
+                job.name_base = source.name_base or source.name
+                job.name_manual = source.name_manual
+                names = {item.name.casefold() for item in self._iter_jobs_locked(include_history=True)}
+                job.name = self._unique_job_name(job.name_base, names, manual=job.name_manual)
+            else:
+                self._set_auto_job_name_locked(job)
             self._pending.append(job)
             self._condition.notify_all()
         self._schedule_recovery_checkpoint()
