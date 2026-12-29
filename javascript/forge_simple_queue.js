@@ -522,7 +522,7 @@
       : unknownJobs ? `${etaLabel} -` : "";
     const etaHint = [
       data?.eta?.overdue && "The running job has exceeded its estimate.",
-      data?.eta?.preparation_unknown && "Model load time unknown.",
+      data?.eta?.preparation_unknown && "The estimate excludes time remaining in model preparation.",
       unknownJobs && "Some jobs have no estimate.",
       data?.eta?.live && "Estimate uses the current sampling speed.",
       rough && "Estimate based on less similar jobs."
