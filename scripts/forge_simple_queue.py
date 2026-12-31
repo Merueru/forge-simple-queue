@@ -1,28 +1,35 @@
 from __future__ import annotations
 
 import copy
-import pickle
-import re
 import hashlib
 import html
-from io import BytesIO
 import json
 import math
+import pickle
+import re
 import statistics
 import threading
 import time
 import traceback
 from collections import deque
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from fastapi import Body, FastAPI
 import gradio as gr
+from fastapi import Body, FastAPI
 from gradio.context import get_blocks_context
 
-from modules import call_queue, img2img, progress, script_callbacks, scripts, shared, txt2img
-
+from modules import (
+    call_queue,
+    img2img,
+    progress,
+    script_callbacks,
+    scripts,
+    shared,
+    txt2img,
+)
 
 HISTORY_LIMIT = 30
 THUMBNAIL_SIZE = 96
@@ -564,6 +571,7 @@ class SimpleRequest:
 class SimpleQueue:
     def __init__(self):
         self._condition = threading.Condition()
+        self._recovery_write_lock = threading.Lock()
         self._pending: deque[QueueJob] = deque()
         self._history: deque[QueueJob] = deque(maxlen=HISTORY_LIMIT)
         self._eta_path = Path(__file__).resolve().parent.parent / "data" / "eta_timings.json"
@@ -675,11 +683,11 @@ class SimpleQueue:
             return self.cancel_full_edit(str(payload.get("id", "")))
 
         @app.post("/forge-simple-queue/copy")
-        def copy_job(payload: dict[str, Any] = Body(default={})): 
+        def copy_job(payload: dict[str, Any] = Body(default={})):
             return self.copy_job(str(payload.get("id", "")))
 
         @app.post("/forge-simple-queue/reuse")
-        def reuse_job(payload: dict[str, Any] = Body(default={})): 
+        def reuse_job(payload: dict[str, Any] = Body(default={})):
             result = self.reuse_job(str(payload.get("id", "")))
             return {key: value for key, value in result.items() if key != "args"}
 
@@ -955,6 +963,11 @@ class SimpleQueue:
         return jobs
 
     def _checkpoint_recovery(self):
+        # Serialize capture and commit so an older checkpoint cannot overwrite a newer one.
+        with self._recovery_write_lock:
+            self._checkpoint_recovery_serialized()
+
+    def _checkpoint_recovery_serialized(self):
         with self._condition:
             self._recovery_checkpoint_timer = None
             if not self._recovery_enabled:
@@ -992,6 +1005,10 @@ class SimpleQueue:
         self._recovered_count = len(jobs)
 
     def set_recovery_enabled(self, enabled: bool) -> dict[str, Any]:
+        with self._recovery_write_lock:
+            return self._set_recovery_enabled_serialized(enabled)
+
+    def _set_recovery_enabled_serialized(self, enabled: bool) -> dict[str, Any]:
         with self._condition:
             self._recovery_enabled = enabled
             if self._recovery_checkpoint_timer is not None:
